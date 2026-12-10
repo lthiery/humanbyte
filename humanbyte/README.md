@@ -69,6 +69,8 @@ Plain `u64`/`usize` fields can use human-readable serde directly — no newtype 
 struct Config {
     #[serde(with = "humanbyte::serde")]
     buffer_size: usize,
+    #[serde(default, with = "humanbyte::serde::option")]
+    cache_size: Option<usize>,
     #[serde(with = "humanbyte::serde::map_keys")]
     pools: BTreeMap<u64, PoolConfig>,
 }
