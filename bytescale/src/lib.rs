@@ -318,6 +318,71 @@ mod tests {
         assert_eq!(config.pools[&65536], "medium");
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serde_with_option() {
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct Config {
+            #[serde(default, with = "humanbyte::serde::option")]
+            cache_size: Option<usize>,
+            #[serde(
+                default,
+                with = "humanbyte::serde::option",
+                skip_serializing_if = "Option::is_none"
+            )]
+            limit: Option<u64>,
+        }
+
+        // string, integer, null and missing all deserialize
+        let config: Config =
+            serde_json::from_str(r#"{ "cache_size": "1.5 KiB", "limit": 4096 }"#).unwrap();
+        assert_eq!(config.cache_size, Some(1536));
+        assert_eq!(config.limit, Some(4096));
+        let config: Config = serde_json::from_str(r#"{ "cache_size": null }"#).unwrap();
+        assert_eq!(
+            config,
+            Config {
+                cache_size: None,
+                limit: None
+            }
+        );
+
+        // roundtrip
+        let config = Config {
+            cache_size: Some(2048),
+            limit: None,
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(json, r#"{"cache_size":"2.0 KiB"}"#);
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+        let json = serde_json::to_string(&Config {
+            cache_size: None,
+            limit: None,
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"cache_size":null}"#);
+
+        // bad input is an error, not None
+        assert!(serde_json::from_str::<Config>(r#"{ "cache_size": "lots" }"#).is_err());
+
+        // toml (no null): missing field is None
+        let config: Config = toml::from_str("limit = \"1 MiB\"").unwrap();
+        assert_eq!(
+            config,
+            Config {
+                cache_size: None,
+                limit: Some(1_048_576)
+            }
+        );
+
+        // toml omits None fields on its own, even without skip_serializing_if
+        let toml = toml::to_string(&config).unwrap();
+        assert_eq!(toml.trim(), r#"limit = "1.0 MiB""#);
+        assert_eq!(toml::from_str::<Config>(&toml).unwrap(), config);
+    }
+
     #[cfg(feature = "schemars")]
     #[test]
     fn test_json_schema() {

@@ -306,6 +306,8 @@ impl<T: From<u64>> core::ops::RangeBounds<T> for HumanByteRange<T> {
 /// struct Config {
 ///     #[serde(with = "humanbyte::serde")]
 ///     buffer_size: usize,
+///     #[serde(default, with = "humanbyte::serde::option")]
+///     cache_size: Option<usize>,
 ///     #[serde(with = "humanbyte::serde::map_keys")]
 ///     pools: BTreeMap<u64, PoolConfig>,
 /// }
@@ -369,6 +371,64 @@ pub mod serde {
         }
     }
 
+    /// Private adapter so the parent module's functions can be reused
+    /// wherever serde wants a `Serialize`/`Deserialize` type.
+    struct Bytes<T>(T);
+
+    impl<T: Copy + TryInto<u64>> ::serde::Serialize for Bytes<T> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serialize(&self.0, serializer)
+        }
+    }
+
+    impl<'de, T: TryFrom<u64>> ::serde::Deserialize<'de> for Bytes<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserialize(deserializer).map(Bytes)
+        }
+    }
+
+    /// Like the parent module, but for `Option` fields (`Option<usize>`,
+    /// `Option<u64>`, ...). `None` serializes as the format's null/absent
+    /// value; `Some` serializes like the parent module.
+    ///
+    /// As with any `#[serde(with = ...)]` field, add `#[serde(default)]` if
+    /// the field may be missing from the input. Formats without a null (e.g.
+    /// TOML) omit `None` fields on their own; add
+    /// `skip_serializing_if = "Option::is_none"` to also omit them from
+    /// formats that would write `null` (e.g. JSON).
+    ///
+    /// ```ignore
+    /// #[derive(Serialize, Deserialize)]
+    /// struct Config {
+    ///     #[serde(default, with = "humanbyte::serde::option")]
+    ///     cache_size: Option<usize>,
+    /// }
+    /// ```
+    pub mod option {
+        use ::serde::{Deserialize, Deserializer, Serializer};
+
+        use super::Bytes;
+
+        pub fn serialize<T, S>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            T: Copy + TryInto<u64>,
+            S: Serializer,
+        {
+            match value {
+                Some(value) => serializer.serialize_some(&Bytes(*value)),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+        where
+            T: TryFrom<u64>,
+            D: Deserializer<'de>,
+        {
+            Ok(Option::<Bytes<T>>::deserialize(deserializer)?.map(|Bytes(value)| value))
+        }
+    }
+
     /// Like the parent module, but for `BTreeMap`s keyed by byte sizes.
     pub mod map_keys {
         use alloc::collections::BTreeMap;
@@ -376,7 +436,7 @@ pub mod serde {
         use ::serde::ser::SerializeMap;
         use ::serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-        use super::{ByteVisitor, Format, to_string};
+        use super::Bytes;
 
         pub fn serialize<K, V, S>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
         where
@@ -384,17 +444,9 @@ pub mod serde {
             V: Serialize,
             S: Serializer,
         {
-            let human_readable = serializer.is_human_readable();
             let mut ser = serializer.serialize_map(Some(map.len()))?;
             for (key, value) in map {
-                let key: u64 = (*key)
-                    .try_into()
-                    .map_err(|_| ::serde::ser::Error::custom("byte size doesn't fit in u64"))?;
-                if human_readable {
-                    ser.serialize_entry(&to_string(key, Format::IEC), value)?;
-                } else {
-                    ser.serialize_entry(&key, value)?;
-                }
+                ser.serialize_entry(&Bytes(*key), value)?;
             }
             ser.end()
         }
@@ -405,21 +457,6 @@ pub mod serde {
             V: Deserialize<'de>,
             D: Deserializer<'de>,
         {
-            struct Key<K>(K);
-
-            impl<'de, K: TryFrom<u64>> Deserialize<'de> for Key<K> {
-                fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                    let value = if deserializer.is_human_readable() {
-                        deserializer.deserialize_any(ByteVisitor)?
-                    } else {
-                        deserializer.deserialize_u64(ByteVisitor)?
-                    };
-                    K::try_from(value)
-                        .map(Key)
-                        .map_err(|_| de::Error::custom("byte size overflows target type"))
-                }
-            }
-
             struct MapVisitor<K, V>(core::marker::PhantomData<(K, V)>);
 
             impl<'de, K, V> de::Visitor<'de> for MapVisitor<K, V>
@@ -438,7 +475,7 @@ pub mod serde {
                     mut access: A,
                 ) -> Result<Self::Value, A::Error> {
                     let mut map = BTreeMap::new();
-                    while let Some((Key(key), value)) = access.next_entry::<Key<K>, V>()? {
+                    while let Some((Bytes(key), value)) = access.next_entry::<Bytes<K>, V>()? {
                         map.insert(key, value);
                     }
                     Ok(map)
